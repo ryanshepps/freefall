@@ -65,6 +65,15 @@ pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain s
      so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
      then start Freefall again";
 
+fn frame_digest(bytes: &[u8]) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (bytes.len(), hash)
+}
+
 fn closed(reason: Option<String>) -> String {
     match reason {
         Some(r) => format!("brain closed the session: {r}"),
@@ -127,6 +136,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    last_frame_digest: Option<(usize, u64)>,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -144,6 +154,7 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirm_ask: Option<crate::consent::Ask>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -164,6 +175,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            last_frame_digest: None,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -175,6 +187,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_ask: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -189,6 +202,14 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.queue.is_empty() && self.wake.is_none()
+    }
+
+    pub fn set_confirm_handler(&mut self, ask: crate::consent::Ask) {
+        self.confirm_ask = Some(ask);
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -289,14 +310,18 @@ impl<T: Transport> Client<T> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
-    /// Capture and send one frame if the scope allows it, then the target's
-    /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
+        self.capture_frame(false)
+    }
+
+    pub fn capture_if_changed(&mut self) -> Result<bool, String> {
+        self.capture_frame(true)
+    }
+
+    fn capture_frame(&mut self, only_if_changed: bool) -> Result<bool, String> {
         if self.stopped || self.guard.tripped().is_some() {
             return Ok(false);
         }
-        // Live layout first (#748): bounds, windows and input must agree
-        // with the OS right now, not with startup coordinates.
         self.b.capture.refresh();
         let display = self.cfg.scope.display();
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
@@ -308,8 +333,6 @@ impl<T: Transport> Client<T> {
                 return Ok(false);
             }
         };
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
@@ -317,6 +340,11 @@ impl<T: Transport> Client<T> {
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
             return Ok(false);
         }
+        let digest = frame_digest(&frame.jpeg);
+        if only_if_changed && self.last_frame_digest == Some(digest) {
+            return Ok(false);
+        }
+        self.last_frame_digest = Some(digest);
         self.seq += 1;
         let seq = self.seq;
         let size = [frame.width, frame.height];
@@ -427,7 +455,16 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if self.cfg.confirm == ConfirmPolicy::Approve {
+                    true
+                } else if let Some(ask) = self.confirm_ask.as_mut() {
+                    let question = format!("Confirm action: {} [y/N]: ", r.summary);
+                    crate::consent::parse_explicit_yes(ask(&question).as_deref())
+                } else {
+                    false
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -806,5 +843,33 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    #[test]
+    fn capture_if_changed_skips_identical_frames_while_capture_once_forces() {
+        use crate::fakes;
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, _) = fakes::backends(None);
+        let mut c = Client::new(ClientConfig::new("freefall-linux/0.3"), transport, backends);
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+
+        assert!(c.capture_once().unwrap());
+        assert!(!c.capture_if_changed().unwrap());
+        assert!(c.capture_once().unwrap());
+
+        let mut binary_frames = 0;
+        while let Ok(Some(msg)) = brain.recv(Duration::from_millis(10)) {
+            if matches!(msg, Incoming::Binary(_)) {
+                binary_frames += 1;
+            }
+        }
+        assert_eq!(binary_frames, 2);
     }
 }

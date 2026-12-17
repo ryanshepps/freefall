@@ -175,7 +175,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// The question on stderr, the answer from stdin; None when stdin is not a
 /// terminal (a menu entry, a pipe) or at end of input.
-fn ask_terminal(question: &str) -> Option<String> {
+pub fn ask_terminal(question: &str) -> Option<String> {
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         return None;
@@ -186,6 +186,46 @@ fn ask_terminal(question: &str) -> Option<String> {
     match stdin.lock().read_line(&mut line) {
         Ok(0) | Err(_) => None,
         Ok(_) => Some(line),
+    }
+}
+
+pub fn parse_explicit_yes(answer: Option<&str>) -> bool {
+    answer.is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+pub struct DriveGate {
+    yes_drive: bool,
+    ask: Ask,
+}
+
+impl DriveGate {
+    pub fn new(yes_drive: bool, ask: Ask) -> Self {
+        DriveGate { yes_drive, ask }
+    }
+
+    pub fn terminal(yes_drive: bool) -> Self {
+        DriveGate::new(yes_drive, Box::new(ask_terminal))
+    }
+
+    pub fn check(&mut self, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        if self.yes_drive {
+            output("consent: Drive mode accepted with --yes-drive (press Esc twice to stop)".into());
+            return Ok(());
+        }
+        let question = "Drive mode controls your real mouse and keyboard. \
+                        Press Esc twice within 1 second at any time to stop everything. \
+                        Type yes and press Enter to enable Drive mode: ";
+        let answer = (self.ask)(question);
+        if !parse_explicit_yes(answer.as_deref()) {
+            return Err(match answer {
+                None => "drive mode refused: interactive terminal consent is required (no terminal); \
+                         run in a terminal or pass --yes-drive"
+                    .into(),
+                Some(_) => "drive mode refused: you did not type yes".into(),
+            });
+        }
+        output("consent: Drive mode accepted for this session (press Esc twice to stop)".into());
+        Ok(())
     }
 }
 
@@ -326,5 +366,44 @@ mod tests {
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn drive_gate_requires_explicit_yes_and_rejects_empty_or_no_terminal() {
+        let make = |yes_drive: bool, answer: Option<&'static str>| {
+            let mut answer = Some(answer.map(String::from));
+            DriveGate::new(yes_drive, Box::new(move |_| answer.take().flatten()))
+        };
+
+        assert!(
+            make(false, None)
+                .check(&mut |_| {})
+                .unwrap_err()
+                .contains("--yes-drive")
+        );
+        assert!(
+            make(false, Some("\n"))
+                .check(&mut |_| {})
+                .unwrap_err()
+                .contains("did not type yes")
+        );
+        assert!(
+            make(false, Some("n\n"))
+                .check(&mut |_| {})
+                .unwrap_err()
+                .contains("did not type yes")
+        );
+
+        let mut out = Vec::new();
+        make(false, Some("yes\n")).check(&mut |l| out.push(l)).unwrap();
+        assert!(out[0].contains("Drive mode accepted"), "{out:?}");
+
+        let mut out = Vec::new();
+        make(false, Some("Y\n")).check(&mut |l| out.push(l)).unwrap();
+        assert!(out[0].contains("Drive mode accepted"), "{out:?}");
+
+        let mut out = Vec::new();
+        make(true, None).check(&mut |l| out.push(l)).unwrap();
+        assert!(out[0].contains("--yes-drive"), "{out:?}");
     }
 }

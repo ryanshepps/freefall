@@ -26,6 +26,7 @@ use crate::transport::{Transport, WsTransport};
 pub struct Args {
     pub brain: String,
     pub text: Option<String>,
+    pub connect: bool,
     pub mode: Mode,
     pub private: Option<String>,
     pub fake: bool,
@@ -33,17 +34,20 @@ pub struct Args {
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
     pub yes: bool,
+    pub yes_drive: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
+        connect: false,
         mode: Mode::DryRun,
         private: None,
         fake: false,
         seconds: 30,
         yes: false,
+        yes_drive: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -51,28 +55,20 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--brain" => a.brain = value()?,
             "--text" => a.text = Some(value()?),
+            "--connect" => a.connect = true,
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--yes-drive" => a.yes_drive = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    if a.connect && a.text.is_some() {
+        return Err("--connect and --text cannot be used together".into());
     }
-    // Background acts only on a bound app, and only --private binds one: a full
-    // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
         return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
     }
@@ -82,7 +78,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --connect] [--mode dry-run|background|guide|drive] [--private NAME] [--seconds N] [--yes] [--yes-drive]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -154,29 +150,22 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
 /// What an OS binary adds to [`run`]: the real Private-mode target and the
 /// user-input monitor (low-level hooks on Windows).
 pub struct RunHooks {
-    /// The app instance `--private NAME` binds to.
     pub target: TargetBinding,
-    /// User input from the OS monitor. The session owns it and polls it
-    /// between brain messages and before every command (Esc twice stops
-    /// everything, other input takes over).
     pub user_events: UserMonitor,
-    /// The consent step before the first frame. None only for `--fake`
-    /// runs, which send the fixture frame, never this computer's screen.
     pub consent: Option<consent::Gate>,
-    /// The owner token of the brain this run started itself (Windows starts
-    /// the bundled brain). None: the token a launcher put in the environment
-    /// for this brain URL, if any (`owner::from_env`).
+    pub drive_consent: Option<consent::DriveGate>,
+    pub confirm_handler: Option<consent::Ask>,
     pub owner_token: Option<String>,
 }
 
 impl RunHooks {
-    /// The hooks of a `--fake` run: the fake target, no user input, no
-    /// consent step.
     pub fn fake() -> Self {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
             consent: None,
+            drive_consent: None,
+            confirm_handler: None,
             owner_token: None,
         }
     }
@@ -215,6 +204,16 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        if a.fake {
+            cfg.drive_consent = true;
+        } else if let Some(gate) = &mut hooks.drive_consent {
+            gate.check(&mut output)?;
+            cfg.drive_consent = true;
+        } else {
+            return Err("drive mode needs interactive consent, which this client does not have".into());
+        }
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -236,6 +235,9 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(ask) = hooks.confirm_handler {
+        c.set_confirm_handler(ask);
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
@@ -244,17 +246,11 @@ pub fn run_with_output(
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
     output(disclosure::line(&created, &disclosure::env_base_url));
-    // No request, no frame: a bare launch (the Linux menu entry, the Windows
-    // Start menu check) only checks the connection and sends no frame. The
-    // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if !a.connect && a.text.is_none() {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
-    // Real runs: the user accepts the recipients before the first frame.
+    }
     if let Some(gate) = &mut hooks.consent {
-        // A brain on another machine receives the screen itself.
         let mut recipients = disclosure::recipients(&created, &disclosure::env_base_url);
         recipients.extend(disclosure::brain_recipient(&a.brain));
         gate.check(&recipients, &mut output)?;
@@ -264,26 +260,30 @@ pub fn run_with_output(
         output(line);
     }
     if !sent {
-        // A refused first capture (Private-mode plan or guard) used to leave
-        // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
-    // Exit: let go of anything the agent still holds (the Drop does it too,
-    // for error paths; this one reports what was released).
+    let outcome = if a.connect {
+        output("connected, waiting for commands (press Esc twice or Ctrl+C to stop)".into());
+        serve_connected(&mut c, Duration::from_millis(500), || start.elapsed(), &mut output)
+    } else {
+        let text = a.text.as_deref().expect("checked above");
+        c.send_text(text)?;
+        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    };
     let released = c.release_input();
-    for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
-    }
-    for s in &c.said {
-        output(format!("say: {s}"));
+    if !a.connect {
+        for r in &c.results {
+            output(format!(
+                "{} ok={} {}",
+                r.cmd_id,
+                r.ok,
+                r.error.as_deref().unwrap_or_default()
+            ));
+        }
+        for s in &c.said {
+            output(format!("say: {s}"));
+        }
     }
     if c.stopped() {
         output("stopped: Esc pressed twice".into());
@@ -291,16 +291,88 @@ pub fn run_with_output(
     if !released.is_empty() {
         output(format!("released: {}", released.join(", ")));
     }
-    // Windows Background input refusals, one hint per command (public #900).
     for hint in c.refusal_hints() {
         output(hint);
     }
-    // The rest of the session log: capture refusals, brain errors,
-    // confirmations and release failures (public #907, #806).
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
     outcome
+}
+
+fn flush_client_output<T: Transport>(
+    c: &mut Client<T>,
+    seen_results: &mut usize,
+    seen_said: &mut usize,
+    output: &mut impl FnMut(String),
+) -> bool {
+    let mut had_results = false;
+    while *seen_results < c.results.len() {
+        let r = &c.results[*seen_results];
+        output(format!(
+            "{} ok={} {}",
+            r.cmd_id,
+            r.ok,
+            r.error.as_deref().unwrap_or_default()
+        ));
+        *seen_results += 1;
+        had_results = true;
+    }
+    while *seen_said < c.said.len() {
+        output(format!("say: {}", c.said[*seen_said]));
+        *seen_said += 1;
+    }
+    for line in log_lines("log", c.log.drain(..)) {
+        output(line);
+    }
+    had_results
+}
+
+fn serve_connected<T: Transport>(
+    c: &mut Client<T>,
+    refresh_interval: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let heartbeat = Duration::from_secs(5);
+    let mut last_poll = elapsed();
+    let mut last_sent = last_poll;
+    let mut seen_results = 0;
+    let mut seen_said = 0;
+    let mut pending_post_action_frame = false;
+    loop {
+        c.poll_user()?;
+        if c.stopped() {
+            flush_client_output(c, &mut seen_results, &mut seen_said, output);
+            return Ok(());
+        }
+        c.pump(Duration::from_millis(100))?;
+        if flush_client_output(c, &mut seen_results, &mut seen_said, output) {
+            pending_post_action_frame = true;
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        let poll_due = now.saturating_sub(last_poll) >= refresh_interval;
+        if c.is_idle() && (pending_post_action_frame || poll_due) {
+            let heartbeat_due = now.saturating_sub(last_sent) >= heartbeat;
+            let sent = if pending_post_action_frame || heartbeat_due {
+                c.capture_once()?
+            } else {
+                c.capture_if_changed()?
+            };
+            for line in log_lines("capture", c.log.drain(..)) {
+                output(line);
+            }
+            let after = elapsed();
+            last_poll = after;
+            if sent {
+                last_sent = after;
+            }
+            pending_post_action_frame = false;
+        }
+    }
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -751,21 +823,23 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_is_the_default_and_drive_is_refused() {
+    fn dry_run_is_the_default_and_connect_and_drive_parse_cleanly() {
         let a = parse_args(&s(&["--fake", "--text", "hi"])).unwrap();
         assert_eq!(
-            (a.mode, a.fake, a.brain.as_str()),
-            (Mode::DryRun, true, DEFAULT_BRAIN_URL)
+            (a.mode, a.fake, a.connect, a.brain.as_str()),
+            (Mode::DryRun, true, false, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        assert_eq!(parse_args(&s(&["--mode", "drive"])).unwrap().mode, Mode::Drive);
+        assert!(parse_args(&s(&["--connect"])).unwrap().connect);
+        assert!(parse_args(&s(&["--connect", "--text", "hi"])).is_err());
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()
                 .contains("--private"),
             "full screen binds no app, so background could never act"
         );
-        for mode in ["dry-run", "guide"] {
+        for mode in ["dry-run", "guide", "drive"] {
             assert!(parse_args(&s(&["--mode", mode])).is_ok(), "{mode} needs no --private");
         }
         assert!(parse_args(&s(&["--mode"])).is_err());
@@ -777,5 +851,139 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn drive_mode_requires_consent_before_connecting() {
+        let (url, brain) = stub_brain(anthropic_brain());
+        let a = parse_args(&s(&["--brain", &url, "--mode", "drive", "--text", "hi"])).unwrap();
+        let err = run_with_output("test", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert!(err.contains("interactive consent"), "{err}");
+
+        let path = consent_file("drive-refuse");
+        let (mut hooks, _) = real_hooks(&path, &[Some("\n")]);
+        hooks.drive_consent = Some(consent::DriveGate::new(false, Box::new(|_| Some("no\n".into()))));
+        let err = run_with_output("test", &a, fakes::backends(None).0, hooks, |_| {}).unwrap_err();
+        assert!(err.contains("did not type yes"), "{err}");
+
+        let path = consent_file("drive-accept");
+        let (mut hooks, _) = real_hooks(&path, &[Some("\n")]);
+        hooks.drive_consent = Some(consent::DriveGate::new(false, Box::new(|_| Some("yes\n".into()))));
+        let mut out = Vec::new();
+        run_with_output("test", &a, fakes::backends(None).0, hooks, |l| out.push(l)).unwrap();
+        let got = brain.join().unwrap();
+        assert!(got.frames >= 1, "{out:?}");
+        assert!(out.iter().any(|l| l.contains("Drive mode accepted")), "{out:?}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn connect_mode_runs_commands_captures_post_action_frame_and_stops_on_double_esc() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let (transport, mut brain) = mem_pair();
+        let (backends, handles) = fakes::backends(None);
+        let mut cfg = ClientConfig::new("freefall-linux/0.3");
+        cfg.mode = Mode::Drive;
+        cfg.drive_consent = true;
+        let mut c = Client::new(cfg, transport, backends);
+
+        let mut polls = 0;
+        let esc = |t| UserEvent {
+            kind: UserEventKind::KeyDown { escape: true },
+            tag: 0,
+            t,
+        };
+        c.set_user_monitor(Box::new(move || {
+            polls += 1;
+            if polls == 3 { vec![esc(1.0), esc(1.2)] } else { vec![] }
+        }));
+
+        let created = json!({"session": "s_1", "brain": "test"});
+        brain
+            .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+            .unwrap();
+        c.start(Duration::from_secs(1)).unwrap();
+        c.capture_once().unwrap();
+        assert_eq!(*handles.grabs.borrow(), 1);
+
+        let batch = json!({
+            "cmds": [{
+                "cmd_id": "c_1",
+                "line": "click 100 100",
+                "mode": "drive",
+                "seq": 1
+            }]
+        });
+        brain
+            .send_text(encode(ev::COMMANDS, Some("s_1"), 0.5, 2, &batch))
+            .unwrap();
+
+        let mut out = Vec::new();
+        let clock = Duration::ZERO;
+        serve_connected(&mut c, Duration::from_secs(60), || clock, &mut |l| out.push(l)).unwrap();
+
+        assert!(c.stopped());
+        assert!(out.iter().any(|l| l.starts_with("c_1 ok=true")), "{out:?}");
+        assert_eq!(*handles.grabs.borrow(), 2);
+        assert!(!handles.posted.borrow().is_empty());
+
+        let mut saw_results = false;
+        while let Ok(Some(msg)) = brain.recv(Duration::from_millis(10)) {
+            if let Incoming::Text(t) = msg
+                && t.contains(ev::COMMAND_RESULTS)
+            {
+                saw_results = true;
+            }
+        }
+        assert!(saw_results);
+    }
+
+    #[test]
+    fn interactive_confirm_handler_answers_requests() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::json;
+
+        let check = |reply: Option<&'static str>, expected_approved: bool| {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(
+                ClientConfig::new("freefall-linux/0.3"),
+                transport,
+                fakes::backends(None).0,
+            );
+            let mut answer = Some(reply.map(String::from));
+            c.set_confirm_handler(Box::new(move |_| answer.take().flatten()));
+            let created = json!({"session": "s_1", "brain": "test"});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            c.start(Duration::from_secs(1)).unwrap();
+            let req = json!({"confirm_id": "k_1", "summary": "Close tab", "countdown_s": 5.0});
+            brain
+                .send_text(encode(ev::CONFIRM_REQUEST, Some("s_1"), 1.0, 2, &req))
+                .unwrap();
+            c.pump(Duration::from_millis(50)).unwrap();
+
+            let mut approved = None;
+            while let Ok(Some(msg)) = brain.recv(Duration::from_millis(10)) {
+                if let Incoming::Text(t) = msg
+                    && t.contains(ev::CONFIRM_REPLY)
+                {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    approved = v["data"]["approved"].as_bool();
+                }
+            }
+            assert_eq!(approved, Some(expected_approved));
+        };
+
+        check(Some("y\n"), true);
+        check(Some("yes\n"), true);
+        check(Some("\n"), false);
+        check(Some("n\n"), false);
+        check(None, false);
     }
 }
