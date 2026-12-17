@@ -52,12 +52,31 @@ need_pipewire() {
   exit 1
 }
 
+wants_help() {
+  skip=0
+  for arg in "$@"; do
+    if [ "$skip" -eq 1 ]; then
+      skip=0
+      continue
+    fi
+    case "$arg" in
+      -h | --help) return 0 ;;
+      --brain | --text | --mode | --private | --seconds | --max-width) skip=1 ;;
+    esac
+  done
+  return 1
+}
+
 case "${1:-}" in
   brain) shift; brain "$@" ;;
   client) shift; need_pipewire; exec "$CLIENT" "$@" ;;
 esac
 
 need_pipewire
+
+if wants_help "$@"; then
+  exec "$CLIENT" "$@"
+fi
 
 # Only the token made below proves a brain; never one from the environment.
 unset FREEFALL_OWNER_TOKEN FREEFALL_OWNER_BRAIN
