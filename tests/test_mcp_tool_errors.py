@@ -57,3 +57,36 @@ def test_point_says_the_instruction_is_missing():
 
     text = asyncio.run(run())
     assert "instruction" in text and "invalid command batch" not in text
+
+
+def test_observe_includes_dimensions_and_act_observe_returns_screenshot():
+    import json
+
+    async def run():
+        async with client() as (ws, s), create_connected_server_and_client_session(build(s)) as c:
+            obs = await c.call_tool("freefall_observe", {})
+            assert not obs.isError
+            meta = json.loads(obs.content[0].text)
+            assert meta["width"] > 0 and meta["height"] > 0
+            assert obs.content[1].mimeType == "image/jpeg"
+
+            acted = await c.call_tool("freefall_act", {"lines": ["click 10 20"], "observe": True})
+            assert not acted.isError
+            act_meta = json.loads(acted.content[0].text)
+            assert act_meta["results"]
+            assert act_meta["width"] == meta["width"] and act_meta["height"] == meta["height"]
+            assert acted.content[1].mimeType == "image/jpeg"
+
+    asyncio.run(run())
+
+
+def test_displays_on_linux_reports_clear_error(monkeypatch):
+    import sys
+
+    from freefall.capture import displays
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="freefall serve"):
+        displays.list_displays()
+    with pytest.raises(RuntimeError, match="freefall serve"):
+        displays.cursor_position()

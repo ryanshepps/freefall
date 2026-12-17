@@ -47,12 +47,21 @@ def _cursor_position_quartz() -> tuple[float, float]:
     return float(p.x), float(p.y)
 
 
+def _unsupported_local_capture() -> RuntimeError:
+    return RuntimeError(
+        f"local Python screen capture is not supported on {sys.platform}; "
+        "start 'freefall serve' and connect a platform client (e.g. 'freefall-linux --connect')"
+    )
+
+
 def list_displays() -> list[DisplayGeometry]:
     if sys.platform == "win32":
         from .displays_win import list_displays as _win_list
 
         return _win_list()
-    return _list_displays_quartz()
+    if sys.platform == "darwin":
+        return _list_displays_quartz()
+    raise _unsupported_local_capture()
 
 
 def cursor_position() -> tuple[float, float]:
@@ -60,7 +69,9 @@ def cursor_position() -> tuple[float, float]:
         from .displays_win import cursor_position as _win_cursor
 
         return _win_cursor()
-    return _cursor_position_quartz()
+    if sys.platform == "darwin":
+        return _cursor_position_quartz()
+    raise _unsupported_local_capture()
 
 
 def display_at(x: float, y: float, displays: list[DisplayGeometry] | None = None) -> DisplayGeometry | None:

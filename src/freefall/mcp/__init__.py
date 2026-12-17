@@ -20,6 +20,13 @@ from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
+MCP_INSTRUCTIONS = (
+    "Drive the desktop directly with freefall_observe (returns a JPEG screenshot plus width, height, seq, and mode) "
+    "and freefall_act (runs command lines in screenshot JPEG pixel coordinates; pass observe=true to receive the "
+    "post-action screenshot in the same call). Only use freefall_run_task when the brain has a real planner model "
+    "configured (not fake:demo)."
+)
+
 
 class LocalHTTP(FastMCP):
     def streamable_http_app(self):
@@ -126,6 +133,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     server = LocalHTTP if http else FastMCP
     m = server(
         "freefall",
+        instructions=MCP_INSTRUCTIONS,
         host=host,
         port=port,
         stateless_http=http,
@@ -134,7 +142,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG screenshot plus width, height, frame sequence, mode, label and task states."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -171,9 +179,26 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
-        return await bridge.call("act", lines=lines)
+    async def freefall_act(lines: list[str], observe: bool = False):
+        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
+
+        Commands:
+          move X Y | click X Y [left|right|middle] [xN] | double X Y | drag X1 Y1 X2 Y2
+          scroll X Y DX DY | type "text" | press KEY[+KEY] | hold KEY | release KEY | wait MS
+          press #N | type #N "text" | focus #N (Private/Background accessibility elements)
+
+        Set observe=true to also return the refreshed screenshot and metadata after acting.
+        """
+        results = await bridge.call("act", lines=lines)
+        if not observe:
+            return results
+        data = await bridge.call("observe")
+        jpeg = data.pop("jpeg")
+        data["results"] = results
+        return [
+            TextContent(type="text", text=json.dumps(data)),
+            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
+        ]
 
     @m.tool()
     async def freefall_point(instruction: str) -> list[str]:
