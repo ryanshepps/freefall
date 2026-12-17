@@ -1719,6 +1719,8 @@ class Session:
                 return dict(
                     jpeg=f.b64(),
                     seq=f.seq,
+                    width=f.width,
+                    height=f.height,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),

@@ -20,6 +20,13 @@ from ..server import Session, socket_path
 
 Mode = Literal["dry-run", "background", "drive", "guide"]
 
+MCP_INSTRUCTIONS = (
+    "Use freefall_observe to capture the latest screen JPEG along with its width, height, seq and mode. "
+    "Use freefall_act to execute command lines in those JPEG pixel coordinates. "
+    "Use freefall_run_task only when the brain is configured with a real planner model (the scripted demo model "
+    "runs in dry-run only)."
+)
+
 
 class LocalHTTP(FastMCP):
     def streamable_http_app(self):
@@ -126,6 +133,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     server = LocalHTTP if http else FastMCP
     m = server(
         "freefall",
+        instructions=MCP_INSTRUCTIONS,
         host=host,
         port=port,
         stateless_http=http,
@@ -134,7 +142,7 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return the latest JPEG plus width, height, frame sequence, mode, label and task states."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -172,7 +180,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels.
+
+        Commands:
+          move X Y | click X Y [left|right|middle] [xN] | double X Y | drag X1 Y1 X2 Y2
+          scroll X Y DX DY | type "text" | press KEY[+KEY] | hold KEY | release KEY | wait MS
+          press #N | type #N "text" | focus #N (accessibility elements in Private/Background mode)
+        """
         return await bridge.call("act", lines=lines)
 
     @m.tool()
